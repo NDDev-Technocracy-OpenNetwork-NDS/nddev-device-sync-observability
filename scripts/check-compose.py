@@ -33,8 +33,8 @@ assert SERVER_LOCK['source_repo']=='NDDev-Technocracy-OpenNetwork-NDS/nddev-devi
 SERVER_SOURCE=SERVER_LOCK['source_commit']
 assert re.fullmatch('[a-f0-9]{40}',SERVER_SOURCE)
 SERVER_IMAGE='nds-server-acceptance:'+SERVER_SOURCE[:12]
-DEBIAN='debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f'
-PG='postgres:18.6-bookworm@sha256:afc7e2d441324c0388fa80c3d24f733b4194a4eb7f47dd8ee2b08eb1a24a647c'
+DEBIAN='debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0'
+PG='postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35'
 
 class CommandFailure(AssertionError):
     def __init__(self,summary,diagnostics):
@@ -284,7 +284,7 @@ def main():
             metric_streams=eventually(lambda:streams('metrics'))
             assert any(name.startswith('nds_observability_events_accepted') for name in metric_streams)
             # src/signals.rs emits this cumulative counter with service identity.
-            # Pinned OpenObserve v1.1.0 stores numeric `value` and the resource/
+            # Pinned OpenObserve v1.1.2 stores numeric `value` and the resource/
             # scope fields below. A stream or export ACK alone is insufficient.
             collector_version=tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
             def current_collector_counter():

@@ -2,7 +2,7 @@
 # Persistent deployment requires separately approved, quota-bound data volumes.
 services:
   postgres:
-    image: postgres:18.6-bookworm@sha256:afc7e2d441324c0388fa80c3d24f733b4194a4eb7f47dd8ee2b08eb1a24a647c
+    image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
     user: postgres
     read_only: true
     cap_drop: [ALL]
@@ -83,7 +83,7 @@ services:
         cache-max-size: 2m
         cache-max-file: '2'
   vector:
-    image: timberio/vector:0.59.0-debian@sha256:98e7b4dfe50750e61470697bbd2fbeca643d12bea97f351005038ef506eab630
+    image: timberio/vector:0.62.0-debian@sha256:6266b1d35c844918ff1c48ea2ec4f57c2b0664c46f3e17fc2418d5dda1692068
     user: '10001:10001'
     command: [--config,/etc/vector/vector.yaml,--threads,"2",--chunk-size-events,"64",--max-decompressed-size-bytes,"1638500",--graceful-shutdown-limit-secs,"10"]
     read_only: true
@@ -100,7 +100,7 @@ services:
     ports: ['127.0.0.1:${NDS_FLUENT_PORT:?required}:24224']
     networks: [pipeline,collector]
   openobserve:
-    image: docker.io/openobserve/openobserve:v1.1.0@sha256:e4d0022fde1d51c15a7ec845f53d5aa69ecec5ad636f77d57cffd50c98a02ed7
+    image: docker.io/openobserve/openobserve:v1.1.2@sha256:4a154849432f75c4fb024de32fe34163c02406c905dab22bf8d213d2e3386392
     user: '10001:10001'
     read_only: true
     cap_drop: [ALL]
