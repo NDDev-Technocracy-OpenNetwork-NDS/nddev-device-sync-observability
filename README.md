@@ -150,7 +150,7 @@ services remain internal. Runtime memory caps fit an 8 GiB single-node plan.
 Persistent deployment additionally needs approved filesystem quotas for data
 volumes. There is no deployment, backup or recovery command in this module.
 
-Vector 0.62.0 (MPL-2.0), OpenObserve 1.1.2 (AGPL-3.0) and PostgreSQL 18.7 images
+Vector 0.62.0 (MPL-2.0), OpenObserve 1.2.0 (AGPL-3.0) and PostgreSQL 19.0 images
 are pinned by manifest digest in `deploy/compose.yaml`. OpenObserve comes from
 the [publisher's registry](https://openobserve.ai/downloads/). Vector uses its native
 directory secret backend, without environment interpolation. OpenObserve vendor
