@@ -68,6 +68,14 @@ def request(url,data=None,token=None,headers=None,method=None):
     body,code=result.stdout.rsplit('\n',1)
     return int(code),body.encode()
 
+def request_binary(url,data,content_type):
+    encoded=base64.b64encode(data).decode()+'\n'
+    script='base64 -d | curl --silent --show-error --noproxy "*" --max-time 12 -X POST -H "Content-Type: $1" --data-binary @- -w "\n%{http_code}" "$2"'
+    result=command('docker','exec','-i',PROBE,'bash','-c',script,'_',content_type,url,input=encoded,check=False,timeout=15)
+    if result.returncode:raise ConnectionError('internal binary test transport unavailable')
+    body,code=result.stdout.rsplit('\n',1)
+    return int(code),body.encode()
+
 def eventually(predicate,seconds=45):
     deadline=time.monotonic()+seconds
     while time.monotonic()<deadline:
@@ -94,6 +102,7 @@ def main():
     assert re.fullmatch('[a-f0-9]{40}',obs_source)
     obs_image='nds-observability-acceptance:'+obs_source[:12]
     command('cargo','build','--locked','-p','nddev-device-sync-telemetry','--example','sdk_probe',cwd=ROOT,timeout=180)
+    command('cargo','build','--locked','--example','otlp_metric_probe',cwd=ROOT,timeout=180)
     source_names=['nddev-device-sync-server','nddev-device-sync-observability','sdk-acceptance']
     client_events=[]
     client_log=os.environ.get('NDS_CLIENT_EVENTS_FILE')
@@ -337,34 +346,20 @@ def main():
             metric_org_b='metric-org-'+secrets.token_hex(6)
             metric_dev_a='metric-dev-'+secrets.token_hex(6)
             metric_dev_b='metric-dev-'+secrets.token_hex(6)
-            now_ns=str(time.time_ns())
-            def metric_resource(user_id,org_id,dev_id,val):
-                return {
-                    'resource':{'attributes':[
-                        {'key':'service.name','value':{'stringValue':'nddev-device-sync-server'}},
-                        {'key':'user.id','value':{'stringValue':user_id}},
-                        {'key':'tenant.id','value':{'stringValue':org_id}},
-                        {'key':'device.id','value':{'stringValue':dev_id}},
-                    ]},
-                    'scopeMetrics':[{'scope':{'name':'nds-acceptance'},'metrics':[{
-                        'name':'nds_acceptance_scoped_metric',
-                        'gauge':{'dataPoints':[{
-                            'timeUnixNano':now_ns,
-                            'asDouble':val,
-                            'attributes':[
-                                {'key':'module','value':{'stringValue':'sync'}},
-                                {'key':'outcome','value':{'stringValue':'ok'}},
-                                {'key':'secret_canary','value':{'stringValue':metric_canary}},
-                            ],
-                        }]},
-                    }]}],
-                }
-            otlp_scoped={'resourceMetrics':[
-                metric_resource(metric_user_a,metric_org_a,metric_dev_a,12.5),
-                metric_resource(metric_user_b,metric_org_b,metric_dev_b,27.25),
-            ]}
-            code,_=request(oo+'/api/default/v1/metrics',otlp_scoped,headers=oo_headers)
-            assert code==200,f'scoped OTLP metric ingest status {code}'
+            metric_specs=[
+                {'name':'nds_acceptance_scoped_metric','service_name':'nddev-device-sync-server','user_id':metric_user_a,'tenant_id':metric_org_a,'device_id':metric_dev_a,'module':'sync','outcome':'ok','canary':metric_canary,'value':12.5},
+                {'name':'nds_acceptance_scoped_metric','service_name':'nddev-device-sync-server','user_id':metric_user_b,'tenant_id':metric_org_b,'device_id':metric_dev_b,'module':'sync','outcome':'ok','canary':metric_canary,'value':27.25},
+            ]
+            otlp_frames=command(
+                TARGET/'debug/examples/otlp_metric_probe',
+                input=''.join(json.dumps(spec)+'\n' for spec in metric_specs),
+                timeout=15,
+            ).stdout.splitlines()
+            assert len(otlp_frames)==len(metric_specs),'expected one real OTLP protobuf frame per scoped metric resource'
+            vector_otlp=endpoint('vector',4318)
+            for frame_hex in otlp_frames:
+                code,_=request_binary(vector_otlp+'/v1/metrics',bytes.fromhex(frame_hex),'application/x-protobuf')
+                assert code==200,f'Vector OTLP metric ingest status {code}'
             def member_scoped_metric():
                 c,b=scoped_metrics('member',metric_user_a,filters={'event_name':'nds_acceptance_scoped_metric'})
                 assert c==200 and metric_canary.encode() not in b
