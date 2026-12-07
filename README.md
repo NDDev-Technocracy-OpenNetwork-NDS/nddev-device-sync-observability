@@ -37,11 +37,16 @@ and sends it in `x-nds-scope-kind` (`member`, `organization` or `global`) and
 widen it. The service reads OpenObserve with its own search account
 (`NDS_OO_SEARCH_URL`, `NDS_OO_SEARCH_USER`, `NDS_OO_SEARCH_PASSWORD_FILE`;
 streams `NDS_OO_ORG`, `NDS_OO_LOGS_STREAM`, `NDS_OO_TRACES_STREAM`). It
-first reads the stream's stored columns, then runs one SQL statement built only
-from fixed column names and validated identifiers. A condition on a column the
-stream has never stored matches nothing instead of failing. The window is at most
-the seven-day retention. One extra hit reports truncation, and every hit is
-projected onto the fixed `DiagnosticRecord` fields; raw rows never leave. Without
+first reads each target stream's stored columns, then runs SQL built only from
+fixed column names and validated identifiers. Logs and traces query their
+configured streams; metrics query OpenObserve metric streams (`type=metrics`),
+either the single validated stream named in `filters.event_name` or a bounded
+set of discovered metric streams merged by timestamp. A condition on a column a
+stream has never stored matches nothing instead of failing, so unscoped
+collector metrics never leak into member or organization scopes. The window is
+at most the seven-day retention. One extra hit or a capped stream list reports
+truncation, and every hit is projected onto the fixed `DiagnosticRecord` fields
+(including metric `name` and finite numeric `value`); raw rows never leave. Without
 `NDS_OO_SEARCH_URL`, search answers `dependency_unavailable`. OpenObserve OSS
 enforces no roles (RBAC is Enterprise-only), so the search account is a separate
 credential on the internal network, not a technically read-only one.
