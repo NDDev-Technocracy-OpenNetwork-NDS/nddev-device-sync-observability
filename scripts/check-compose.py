@@ -34,7 +34,7 @@ SERVER_SOURCE=SERVER_LOCK['source_commit']
 assert re.fullmatch('[a-f0-9]{40}',SERVER_SOURCE)
 SERVER_IMAGE='nds-server-acceptance:'+SERVER_SOURCE[:12]
 DEBIAN='debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0'
-PG='postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35'
+PG='postgres:19.0-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241'
 
 class CommandFailure(AssertionError):
     def __init__(self,summary,diagnostics):
@@ -284,7 +284,7 @@ def main():
             metric_streams=eventually(lambda:streams('metrics'))
             assert any(name.startswith('nds_observability_events_accepted') for name in metric_streams)
             # src/signals.rs emits this cumulative counter with service identity.
-            # Pinned OpenObserve v1.1.2 stores numeric `value` and the resource/
+            # Pinned OpenObserve v1.2.0 stores numeric `value` and the resource/
             # scope fields below. A stream or export ACK alone is insufficient.
             collector_version=tomllib.loads((ROOT/'Cargo.toml').read_text())['package']['version']
             def current_collector_counter():

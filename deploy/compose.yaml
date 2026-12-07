@@ -2,7 +2,7 @@
 # Persistent deployment requires separately approved, quota-bound data volumes.
 services:
   postgres:
-    image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+    image: postgres:19.0-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
     user: postgres
     read_only: true
     cap_drop: [ALL]
@@ -100,7 +100,7 @@ services:
     ports: ['127.0.0.1:${NDS_FLUENT_PORT:?required}:24224']
     networks: [pipeline,collector]
   openobserve:
-    image: docker.io/openobserve/openobserve:v1.1.2@sha256:4a154849432f75c4fb024de32fe34163c02406c905dab22bf8d213d2e3386392
+    image: docker.io/openobserve/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
     user: '10001:10001'
     read_only: true
     cap_drop: [ALL]
