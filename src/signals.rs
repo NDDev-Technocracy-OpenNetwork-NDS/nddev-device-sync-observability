@@ -272,7 +272,15 @@ impl Signals {
         if matches!(reason, "unauthorized" | "invalid") {
             tracing::warn!(event.name="ingress.rejected",module="observability",scope="http",error.type=reason,outcome="rejected");
         }
-        self.rejected.add(1, &[KeyValue::new("reason", reason)]);
+        self.rejected.add(
+            1,
+            &[
+                KeyValue::new("reason", reason),
+                KeyValue::new("error.type", reason),
+                KeyValue::new("module", "observability"),
+                KeyValue::new("outcome", "rejected"),
+            ],
+        );
     }
     pub fn processing(&self, event: &TelemetryEvent) -> Option<ProcessingSpan> {
         if !self.enabled {
