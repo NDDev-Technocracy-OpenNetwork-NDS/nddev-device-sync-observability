@@ -525,16 +525,23 @@ async fn query_stream(
         .get("hits")
         .and_then(Value::as_array)
         .ok_or(SearchError::Unavailable)?;
-    let records = hits
-        .iter()
-        .take(limit)
-        .filter_map(Value::as_object)
-        .filter_map(|hit| {
-            let micros = hit.get(layout.time)?.as_i64()?;
-            Some((micros, project(layout, &request.signal, hit)?))
-        })
-        .collect();
-    Ok((records, hits.len() > limit))
+    let mut records = Vec::with_capacity(limit);
+    let mut extra_valid = false;
+    for hit in hits.iter().filter_map(Value::as_object) {
+        let Some(micros) = hit.get(layout.time).and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(record) = project(layout, &request.signal, hit) else {
+            continue;
+        };
+        if records.len() < limit {
+            records.push((micros, record));
+        } else {
+            extra_valid = true;
+            break;
+        }
+    }
+    Ok((records, extra_valid || hits.len() > limit))
 }
 
 /// Reads one page from OpenObserve with the service's own search account: first each stream's
@@ -1443,5 +1450,167 @@ mod tests {
         assert!(page.records.is_empty());
         assert!(page.truncated);
         assert_eq!(schema_calls.load(Ordering::Relaxed), MAX_METRIC_STREAMS);
+    }
+
+    #[tokio::test]
+    async fn unprojectable_metric_hits_do_not_crowd_out_valid_rows() {
+        use axum::{
+            Json, Router,
+            extract::{Path, RawQuery},
+            routing::{get, post},
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = Router::new()
+            .route(
+                "/oo/api/default/streams",
+                get(|RawQuery(query): RawQuery| async move {
+                    assert_eq!(query.as_deref(), Some("type=metrics"));
+                    Json(serde_json::json!({"list": [
+                        {"name": "nds_metric_stale_head", "metrics_meta": {"metric_type": "Gauge"}},
+                        {"name": "nds_metric_older", "metrics_meta": {"metric_type": "Gauge"}}
+                    ]}))
+                }),
+            )
+            .route(
+                "/oo/api/default/streams/{stream}/schema",
+                get(
+                    |Path(stream): Path<String>, RawQuery(query): RawQuery| async move {
+                        assert_eq!(query.as_deref(), Some("type=metrics"));
+                        Json(serde_json::json!({
+                            "name": stream,
+                            "schema": [
+                                {"name": "_timestamp", "type": "Int64"},
+                                {"name": "__name__", "type": "Utf8"},
+                                {"name": "service_name", "type": "Utf8"},
+                                {"name": "value", "type": "Float64"}
+                            ]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/oo/api/default/_search",
+                post(
+                    |RawQuery(query): RawQuery, Json(body): Json<Value>| async move {
+                        assert_eq!(query.as_deref(), Some("type=metrics"));
+                        let sql = body["query"]["sql"].as_str().unwrap();
+                        let size = body["query"]["size"].as_u64().unwrap() as usize;
+                        let rows = if sql.contains("FROM \"nds_metric_stale_head\"") {
+                            vec![
+                                // Newest row is stale / missing numeric value.
+                                serde_json::json!({
+                                    "_timestamp": 1_793_500_000_000_500_i64,
+                                    "__name__": "nds_metric_stale_head",
+                                    "service_name": "nddev-device-sync-observability",
+                                    "value": Value::Null
+                                }),
+                                // Older valid sample within the fetched size=limit+1 window.
+                                serde_json::json!({
+                                    "_timestamp": 1_793_500_000_000_400_i64,
+                                    "__name__": "nds_metric_stale_head",
+                                    "service_name": "nddev-device-sync-observability",
+                                    "value": 11.5
+                                }),
+                            ]
+                        } else {
+                            vec![serde_json::json!({
+                                "_timestamp": 1_793_500_000_000_300_i64,
+                                "__name__": "nds_metric_older",
+                                "service_name": "nddev-device-sync-observability",
+                                "value": 2.0
+                            })]
+                        };
+                        let hits: Vec<_> = rows.into_iter().take(size).collect();
+                        Json(serde_json::json!({"hits": hits}))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, fake).await });
+        let config = SearchConfig {
+            url: reqwest::Url::parse(&format!("http://{address}/oo/")).unwrap(),
+            organization: "default".into(),
+            logs: "nds".into(),
+            traces: "default".into(),
+            user: "nds-search@nddev.local".into(),
+            password: crate::config::Secret::for_tests("read-only-password"),
+        };
+        let now = timestamp::parse("2026-11-01T02:00:00Z").unwrap();
+
+        // Single-stream limit=1 skips the stale newest row and returns the valid older row
+        // while keeping conservative truncation reporting because raw hits filled size=limit+1.
+        let single = search(
+            &reqwest::Client::new(),
+            &config,
+            &Scope::Global,
+            &DiagnosticSearchRequest {
+                limit: 1,
+                ..metric_request(Some("nds_metric_stale_head"))
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(single.records.len(), 1);
+        assert_eq!(
+            (single.records[0].name.as_deref(), single.records[0].value),
+            (Some("nds_metric_stale_head"), Some(11.5))
+        );
+        assert!(single.truncated);
+
+        // Merged multi-stream paging at limit=1 selects the valid 400us sample from
+        // nds_metric_stale_head ahead of the 300us sample from nds_metric_older.
+        let merged_one = search(
+            &reqwest::Client::new(),
+            &config,
+            &Scope::Global,
+            &DiagnosticSearchRequest {
+                limit: 1,
+                ..metric_request(None)
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged_one.records.len(), 1);
+        assert_eq!(
+            (
+                merged_one.records[0].name.as_deref(),
+                merged_one.records[0].value
+            ),
+            (Some("nds_metric_stale_head"), Some(11.5))
+        );
+        assert!(merged_one.truncated);
+
+        // Merged multi-stream paging at limit=2 fills both slots instead of under-returning.
+        let merged_two = search(
+            &reqwest::Client::new(),
+            &config,
+            &Scope::Global,
+            &DiagnosticSearchRequest {
+                limit: 2,
+                ..metric_request(None)
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged_two.records.len(), 2);
+        assert_eq!(
+            (
+                merged_two.records[0].name.as_deref(),
+                merged_two.records[0].value
+            ),
+            (Some("nds_metric_stale_head"), Some(11.5))
+        );
+        assert_eq!(
+            (
+                merged_two.records[1].name.as_deref(),
+                merged_two.records[1].value
+            ),
+            (Some("nds_metric_older"), Some(2.0))
+        );
+        assert!(!merged_two.truncated);
     }
 }
