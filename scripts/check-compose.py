@@ -581,7 +581,6 @@ def main():
                     holders.append(proc)
                     proc.stdin.write(base64.b64encode(hdr).decode()+'\n'+base64.b64encode(part2).decode()+'\n')
                     proc.stdin.flush()
-                for proc in holders:
                     line=proc.stdout.readline().strip()
                     assert line=='HELD',f'holder failed to park request: {line!r}'
                 time.sleep(0.4)
@@ -592,7 +591,6 @@ def main():
                 for proc in holders:
                     proc.stdin.write('GO\n')
                     proc.stdin.flush()
-                for proc in holders:
                     out,err=proc.communicate(timeout=10)
                     assert proc.returncode==0,f'holder exit {proc.returncode}: {err}'
                     assert 'HTTP/1.1 200 OK' in out and '"accepted":1' in out,f'held valid request failed: {out!r}'
