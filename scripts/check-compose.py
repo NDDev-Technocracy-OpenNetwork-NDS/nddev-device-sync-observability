@@ -299,6 +299,89 @@ def main():
             eventually(current_collector_counter)
             eventually(lambda:status()['metrics']['successes']>0 and status()['traces']['successes']>0)
             print('Actual server trace-correlated log searchable; native processing OTLP span and operational metrics searchable')
+            allowed_record_keys={'timestamp','signal','service_name','event_name','module','outcome','error_type','severity','operation_id','device_id','user_id','tenant_id','trace_id','span_id','name','duration_ms','value'}
+            def scoped_metrics(kind,subject,filters=None,org=None,limit=50):
+                body={'scope':kind,'signal':'metrics','start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':limit}
+                if org is not None:body['organization_id']=org
+                if filters is not None:body['filters']=filters
+                return scoped(kind,subject,body)
+            # Scoped diagnostic metrics search (P2): global collector metrics, bounded discovery,
+            # filter refusal, and exact member/organization/global isolation with redaction.
+            code,body=scoped_metrics('global',None,filters={'event_name':'nds_observability_events_accepted'})
+            assert code==200,f'global filtered metrics search status {code}'
+            metric_hits=json.loads(body)['records']
+            assert any(
+                r['signal']=='metrics'
+                and r['service_name']=='nddev-device-sync-observability'
+                and r.get('name')=='nds_observability_events_accepted'
+                and type(r.get('value')) in (int,float)
+                and math.isfinite(r['value']) and r['value']>0
+                for r in metric_hits
+            ),'global filtered metrics search must return positive collector counter'
+            assert all(set(r)<=allowed_record_keys for r in metric_hits)
+            code,body=scoped_metrics('global',None)
+            assert code==200,f'global metrics discovery status {code}'
+            discovered=json.loads(body)['records']
+            assert any(r.get('name')=='nds_observability_events_accepted' and r.get('value',0)>0 for r in discovered)
+            assert all(set(r)<=allowed_record_keys for r in discovered)
+            code,body=scoped_metrics('member','nds-absent-user',filters={'event_name':'nds_observability_events_accepted'})
+            assert code==200 and json.loads(body)['records']==[],'unscoped collector metrics must not leak to member scope'
+            code,body=scoped_metrics('organization','nds-absent-org',filters={'event_name':'nds_observability_events_accepted'},org='nds-absent-org')
+            assert code==200 and json.loads(body)['records']==[],'unscoped collector metrics must not leak to organization scope'
+            assert scoped_metrics('global',None,filters={'trace_id':trace})[0]==400
+            assert scoped_metrics('global',None,filters={'event_name':'..'})[0]==400
+            metric_canary='CANARY_METRIC_'+secrets.token_hex(12)
+            metric_user_a='metric-user-'+secrets.token_hex(6)
+            metric_user_b='metric-user-'+secrets.token_hex(6)
+            metric_org_a='metric-org-'+secrets.token_hex(6)
+            metric_org_b='metric-org-'+secrets.token_hex(6)
+            metric_dev_a='metric-dev-'+secrets.token_hex(6)
+            metric_dev_b='metric-dev-'+secrets.token_hex(6)
+            now_ns=str(time.time_ns())
+            def metric_resource(user_id,org_id,dev_id,val):
+                return {
+                    'resource':{'attributes':[
+                        {'key':'service.name','value':{'stringValue':'nddev-device-sync-server'}},
+                        {'key':'user.id','value':{'stringValue':user_id}},
+                        {'key':'tenant.id','value':{'stringValue':org_id}},
+                        {'key':'device.id','value':{'stringValue':dev_id}},
+                    ]},
+                    'scopeMetrics':[{'scope':{'name':'nds-acceptance'},'metrics':[{
+                        'name':'nds_acceptance_scoped_metric',
+                        'gauge':{'dataPoints':[{
+                            'timeUnixNano':now_ns,
+                            'asDouble':val,
+                            'attributes':[
+                                {'key':'module','value':{'stringValue':'sync'}},
+                                {'key':'outcome','value':{'stringValue':'ok'}},
+                                {'key':'secret_canary','value':{'stringValue':metric_canary}},
+                            ],
+                        }]},
+                    }]}],
+                }
+            otlp_scoped={'resourceMetrics':[
+                metric_resource(metric_user_a,metric_org_a,metric_dev_a,12.5),
+                metric_resource(metric_user_b,metric_org_b,metric_dev_b,27.25),
+            ]}
+            code,_=request(oo+'/api/default/v1/metrics',otlp_scoped,headers=oo_headers)
+            assert code==200,f'scoped OTLP metric ingest status {code}'
+            def member_scoped_metric():
+                c,b=scoped_metrics('member',metric_user_a,filters={'event_name':'nds_acceptance_scoped_metric'})
+                assert c==200 and metric_canary.encode() not in b
+                return json.loads(b)['records']
+            member_rows=eventually(member_scoped_metric)
+            assert len(member_rows)==1 and member_rows[0]['value']==12.5 and member_rows[0]['user_id']==metric_user_a and member_rows[0]['tenant_id']==metric_org_a and member_rows[0]['device_id']==metric_dev_a and member_rows[0]['name']=='nds_acceptance_scoped_metric'
+            assert all(set(r)<=allowed_record_keys for r in member_rows)
+            code,body=scoped_metrics('organization',metric_org_a,filters={'event_name':'nds_acceptance_scoped_metric'},org=metric_org_a)
+            assert code==200 and metric_canary.encode() not in body
+            org_rows=json.loads(body)['records']
+            assert len(org_rows)==1 and org_rows[0]['value']==12.5 and org_rows[0]['tenant_id']==metric_org_a
+            assert scoped_metrics('organization',metric_org_a,filters={'event_name':'nds_acceptance_scoped_metric'},org=metric_org_b)[0]==403
+            assert scoped('member',metric_user_a,{'scope':'global','signal':'metrics','start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':10})[0]==403
+            code,body=scoped_metrics('global',None,filters={'event_name':'nds_acceptance_scoped_metric'})
+            assert code==200 and metric_canary.encode() not in body
+            assert {r['value'] for r in json.loads(body)['records']}=={12.5,27.25}
+            print('Scoped diagnostic metrics search verified: collector metrics, member/organization/global isolation, redaction and filter refusal passed')
             def incidents():
                 code,body=request(obs+'/v2/observability/incidents',token=values['admin_token']);assert code==200;return json.loads(body)['incidents']
             # The records come from the actual shared Rust producer, not hand-
@@ -390,6 +473,149 @@ def main():
             assert ingest([recovery])['accepted']==1
             eventually(lambda:any(row['incident_id']==delayed_incident['incident_id'] and row['state']=='resolved' for row in incidents()))
             print('Delayed SDK records indexed once; high-water/freshness retained; late failure observed and later recovery resolved it; rebinding rejected')
+
+            # Hostile content end-to-end proof: SDK untrusted/oversized fields and direct
+            # malformed/oversized/extra-field collector ingress never expose canaries in storage
+            # or scoped search, while logging.fields.rejected and rejection metrics stay exact.
+            def latest_rejection_metric(kind):
+                c,b=scoped_metrics('global',None,filters={'event_name':'nds_observability_requests_rejected','module':'observability','outcome':'rejected'},limit=100)
+                assert c==200,f'rejection metrics search status {c}'
+                vals=[r['value'] for r in json.loads(b)['records'] if r.get('error_type')==kind and type(r.get('value')) in (int,float)]
+                return max(vals) if vals else 0.0
+            sdk_canary='CANARY_SDK_'+secrets.token_hex(12)
+            hostile_probe=command(TARGET/'debug/examples/sdk_probe','--hostile-fields',env=os.environ|{'NDS_TEST_CANARY':sdk_canary},timeout=5)
+            assert not hostile_probe.stderr and sdk_canary not in hostile_probe.stdout
+            hostile_records=[json.loads(line) for line in hostile_probe.stdout.splitlines()]
+            sdk_rejected=next(event for event in hostile_records if event['event.name']=='logging.fields.rejected')
+            assert sdk_rejected['rejected_count']==3 and sdk_rejected['outcome']=='rejected'
+            sanitized_event=next(event for event in hostile_records if event['event.name']=='operation.completed')
+            assert sanitized_event['user.id']=='hostile-user' and 'operation.id' not in sanitized_event
+            assert ingest(hostile_records)['accepted']==len(hostile_records)
+            def searchable_fields_rejected():
+                c,b=scoped('global',None,{'scope':'global','signal':'logs','filters':{'event_name':'logging.fields.rejected','outcome':'rejected'},'start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':20})
+                assert c==200 and sdk_canary.encode() not in b
+                return [r for r in json.loads(b)['records'] if r['service_name']=='sdk-acceptance' and r.get('module')=='process']
+            eventually(searchable_fields_rejected)
+            eventually(lambda:any(row.get('rejected_count')==3 for row in search('nds','logs',"event_name='logging.fields.rejected' AND service_name='sdk-acceptance'")))
+            def searchable_sanitized():
+                c,b=scoped('member','hostile-user',{'scope':'member','signal':'logs','filters':{'trace_id':sanitized_event['trace_id']},'start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':10})
+                assert c==200 and sdk_canary.encode() not in b
+                return json.loads(b)['records']
+            sanitized_hits=eventually(searchable_sanitized)
+            assert len(sanitized_hits)==1 and sanitized_hits[0]['event_name']=='operation.completed' and 'operation_id' not in sanitized_hits[0]
+            invalid_before=latest_rejection_metric('invalid')
+            ingress_canary='CANARY_INGRESS_'+secrets.token_hex(12)
+            hostile_base=sanitized_event | {'producer.instance_id':str(uuid.uuid4()),'producer.sequence':1}
+            hostile_payloads=[
+                json.dumps(hostile_base | {'secret_canary':ingress_canary,'authorization':'Bearer '+ingress_canary})+'\n',
+                json.dumps(hostile_base | {'event.name':'bad '+ingress_canary})+'\n',
+                json.dumps(hostile_base | {'error.type':ingress_canary+'_'+'x'*17000})+'\n',
+                '{"malformed":"'+ingress_canary+'\n',
+            ]
+            for payload in hostile_payloads:
+                code,reply=request(obs+'/v2/observability/events',payload,token=values['ingest_token'],headers={'Content-Type':'application/x-ndjson'})
+                assert code==400 and json.loads(reply)=={'error':'invalid_request'},f'expected 400 invalid_request, got {code} {reply!r}'
+            assert sql('postgres',f"SELECT count(*) FROM event_receipts WHERE payload IS NOT NULL AND (position('{sdk_canary}' in convert_from(payload,'UTF8'))>0 OR position('{ingress_canary}' in convert_from(payload,'UTF8'))>0)")=='0'
+            def searchable_ingress_rejected():
+                c,b=scoped('global',None,{'scope':'global','signal':'logs','filters':{'event_name':'ingress.rejected','outcome':'rejected'},'start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':50})
+                assert c==200 and ingress_canary.encode() not in b and sdk_canary.encode() not in b
+                return [r for r in json.loads(b)['records'] if r.get('error_type')=='invalid']
+            eventually(searchable_ingress_rejected)
+            eventually(lambda:latest_rejection_metric('invalid')==invalid_before+len(hostile_payloads))
+            now_us=time.time_ns()//1000
+            code,all_logs_body=request(oo+'/api/default/_search?type=logs',{'query':{'sql':'SELECT * FROM "nds"','start_time':metrics_since-60_000_000,'end_time':now_us+60_000_000,'from':0,'size':1000}},headers=oo_headers)
+            assert code==200,f'full log canary audit status {code}'
+            all_hits=json.loads(all_logs_body).get('hits',[])
+            assert len(all_hits)<1000,'canary audit must inspect every stored log row'
+            assert sdk_canary.encode() not in all_logs_body and ingress_canary.encode() not in all_logs_body
+            for canary in [sdk_canary,ingress_canary]:
+                c,b=scoped('global',None,{'scope':'global','signal':'logs','start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':200})
+                assert c==200 and canary.encode() not in b
+            print('Hostile content proof passed: canaries/oversized/malformed/extra fields rejected and never searchable; logging.fields.rejected and exact rejection metrics visible')
+
+            # Bounded collector admission saturation proof: hold all 8 HTTP permits with partial
+            # valid bodies, verify overflow requests fail with 503 capacity_exhausted and exact
+            # capacity rejection metric, complete all 8 held requests cleanly, and verify
+            # subsequent healthy ingest succeeds without invented loss.
+            eventually(lambda:status()['queued_events']==0)
+            capacity_before=latest_rejection_metric('capacity')
+            sat_device=str(uuid.uuid4())
+            sat_base=next(event for event in cycle if event['event.name']=='client.ready')
+            def sat_event(trace_id):
+                return sat_base | {
+                    'service.name':'nddev-device-sync-client',
+                    'device.id':sat_device,
+                    'producer.instance_id':str(uuid.uuid4()),
+                    'producer.sequence':1,
+                    'trace_id':trace_id,
+                    'span_id':secrets.token_hex(8),
+                }
+            held_traces=[uuid.uuid4().hex for _ in range(8)]
+            overflow_traces=[uuid.uuid4().hex for _ in range(3)]
+            holder_script=(
+                'IFS= read -r hdr_b64 && IFS= read -r tail_b64 && '
+                'exec 3<>/dev/tcp/observability/8080 && '
+                'printf "%s" "$hdr_b64" | base64 -d >&3 && '
+                'echo HELD && '
+                'IFS= read -r _ && '
+                'printf "%s" "$tail_b64" | base64 -d >&3 && '
+                'cat <&3'
+            )
+            holders=[]
+            try:
+                for trace_id in held_traces:
+                    body_bytes=(json.dumps(sat_event(trace_id),separators=(',',':'))+'\n').encode()
+                    part1,part2=body_bytes[:16],body_bytes[16:]
+                    hdr=(
+                        'POST /v2/observability/events HTTP/1.1\r\n'
+                        'Host: observability:8080\r\n'
+                        f'Authorization: Bearer {values["ingest_token"]}\r\n'
+                        'Content-Type: application/x-ndjson\r\n'
+                        f'Content-Length: {len(body_bytes)}\r\n'
+                        'Connection: close\r\n\r\n'
+                    ).encode()+part1
+                    proc=subprocess.Popen(
+                        ['docker','exec','-i',PROBE,'bash','-c',holder_script],
+                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True
+                    )
+                    holders.append(proc)
+                    proc.stdin.write(base64.b64encode(hdr).decode()+'\n'+base64.b64encode(part2).decode()+'\n')
+                    proc.stdin.flush()
+                for proc in holders:
+                    line=proc.stdout.readline().strip()
+                    assert line=='HELD',f'holder failed to park request: {line!r}'
+                time.sleep(0.4)
+                for overflow_trace in overflow_traces:
+                    payload=json.dumps(sat_event(overflow_trace),separators=(',',':'))+'\n'
+                    code,reply=request(obs+'/v2/observability/events',payload,token=values['ingest_token'],headers={'Content-Type':'application/x-ndjson'})
+                    assert code==503 and json.loads(reply)=={'error':'capacity_exhausted'},f'expected 503 capacity_exhausted, got {code} {reply!r}'
+                for proc in holders:
+                    proc.stdin.write('GO\n')
+                    proc.stdin.flush()
+                for proc in holders:
+                    out,err=proc.communicate(timeout=10)
+                    assert proc.returncode==0,f'holder exit {proc.returncode}: {err}'
+                    assert 'HTTP/1.1 200 OK' in out and '"accepted":1' in out,f'held valid request failed: {out!r}'
+            finally:
+                for proc in holders:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            post_sat_trace=uuid.uuid4().hex
+            assert ingest([sat_event(post_sat_trace)])['accepted']==1
+            def all_sat_searchable():
+                c,b=scoped('global',None,{'scope':'global','signal':'logs','filters':{'device_id':sat_device},'start':stamp(time.time()-3600),'end':stamp(time.time()+30),'limit':20})
+                assert c==200
+                rows=json.loads(b)['records']
+                return rows if len(rows)==len(held_traces)+1 else None
+            sat_rows=eventually(all_sat_searchable)
+            sat_found_traces={r['trace_id'] for r in sat_rows}
+            assert sat_found_traces==set(held_traces)|{post_sat_trace}
+            assert not (sat_found_traces & set(overflow_traces))
+            for overflow_trace in overflow_traces:
+                assert not search('nds','logs',"trace_id='"+overflow_trace+"'")
+            eventually(lambda:latest_rejection_metric('capacity')==capacity_before+len(overflow_traces))
+            print('Bounded collector admission saturation passed: 503 capacity_exhausted exact, held requests completed without loss, subsequent healthy ingest verified')
 
             if client_events:
                 for start in range(0,len(client_events),100):ingest(client_events[start:start+100])

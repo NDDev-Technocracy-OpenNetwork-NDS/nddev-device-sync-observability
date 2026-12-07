@@ -57,6 +57,24 @@ fn main() {
             .report_client_lifecycle(nddev_device_sync_telemetry::view::ClientLifecycle::Ready);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--hostile-fields") {
+        let canary = std::env::var("NDS_TEST_CANARY").expect("owned runtime canary");
+        assert!(!canary.is_empty());
+        let oversized = format!("{canary}-{}", "x".repeat(160));
+        let span = operation_span("organizations", "io").expect("valid hostile-field span");
+        let _entered = span.enter();
+        tracing::info!(
+            event.name = "operation.completed",
+            outcome = "ok",
+            user.id = "hostile-user",
+            tenant.id = "hostile-org",
+            device.id = "hostile-device",
+            secret_token = canary.as_str(),
+            raw_payload = canary.as_str(),
+            operation.id = oversized.as_str()
+        );
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--panic") {
         panic!("SYNTHETIC_PRIVATE_PANIC /private/example token=do-not-emit");
     }
